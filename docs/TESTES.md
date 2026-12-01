@@ -25,27 +25,35 @@ PASS balanceamento: 3 backends distintos em 9 requisições
 
 ## A. Reinício automático
 
-Neste ambiente, `docker kill --signal=SIGKILL "$(docker compose ps -q backend2)"` deixou o container em `Exited (137)` com `RestartCount=0`. Após religá-lo, enviei `SIGINT` ao Flask de dentro do container e aguardei o healthcheck.
+`docker stop` e `docker kill --signal=SIGKILL` são paradas manuais. Nesse caso, o Docker suspende a política de reinício. O teste anterior com `docker kill` deixou o container em `Exited (137)` com `RestartCount=0`, resultado esperado. [Políticas de reinício do Docker](https://docs.docker.com/engine/containers/start-containers-automatically/).
+
+Para simular um crash no Docker Desktop, o teste enviou SIGKILL diretamente ao PID na VM Linux. O container auxiliar compartilhou o namespace de PID do host, sem rede e com apenas a capacidade `KILL`.
 
 ```bash
-docker compose start backend2
-sleep 12
 cid=$(docker compose ps -q backend2)
-docker compose exec -T backend2 sh -c 'kill -INT 1'
-# Aguarde até o healthcheck voltar a healthy.
-docker inspect -f '{{.RestartCount}} {{.State.Health.Status}}' "$cid"
+pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+test "$pid" -gt 1
+docker inspect -f '{{.RestartCount}}' "$cid"
+docker run --rm --network none --pid=host --cap-drop=ALL --cap-add=KILL alpine kill -9 "$pid"
+sleep 5
+docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.Status}}' "$cid"
+docker events --since 2m --until 1s --filter event=die --filter container="$cid" --format '{{.Actor.Attributes.exitCode}}' | tail -n 1
+docker compose up -d --no-build --wait backend2
 docker compose ps backend2
 ./scripts/smoke-test.sh
 ```
 
 ```text
-1 healthy
+0
+1 0 running
+137
 guessgame-backend2-1   ...   Up 6 seconds (healthy)
 PASS balanceamento: 3 backends distintos em 9 requisições
 ```
 
-O mesmo container voltou com o contador incrementado e o smoke test saiu com código 0.
-A política de reinício reage à saída do processo. Um healthcheck com estado `unhealthy` por si só não reinicia o container.
+O mesmo container voltou com o contador incrementado, atingiu `healthy` e passou no smoke test. O `inspect` mostrou o estado da execução atual, e o evento `die` registrou o código 137 da execução encerrada.
+
+Como observação, `docker compose exec -T backend2 sh -c 'kill -INT 1'` também acionou o reinício no teste anterior, por saída limpa do Flask (código 0). Um healthcheck com estado `unhealthy` por si só não reinicia o container.
 
 ## B. Failover
 
@@ -125,10 +133,70 @@ O ID e o horário de início do NGINX permaneceram iguais.
 
 ## E. Reinício do PostgreSQL
 
+### Reinício explícito via Compose
+
+Com `depends_on.db.restart: true`, o Compose reiniciou os três backends após o banco no teste com a versão v5.5.1. [Ordem de inicialização e parada no Compose](https://docs.docker.com/compose/how-tos/startup-order/).
+
 ```bash
 docker compose restart db
+docker compose ps
+./scripts/smoke-test.sh
+```
+
+```text
+Container guessgame-db-1 Healthy
+Container guessgame-backend3-1 Restarting
+Container guessgame-backend2-1 Restarting
+Container guessgame-backend1-1 Restarting
+backend1/backend2/backend3: Up Less than a second (health: starting)
+PASS balanceamento: 3 backends distintos em 9 requisições
+```
+
+### Recriação do banco
+
+```bash
+docker compose up -d --force-recreate db
+docker compose ps
+./scripts/smoke-test.sh
+```
+
+```text
+Container guessgame-db-1 Recreated
+Container guessgame-db-1 Started
+PASS /api/health retornou 200
+curl: (22) The requested URL returned error: 500
+FAIL criação da partida
+```
+
+No Compose v5.5.1, esse comando selecionou apenas o banco. O `StartedAt` dos três backends permaneceu igual. Para recriar o banco junto com os dependentes em uma única operação, inclua os quatro serviços:
+
+```bash
+docker compose up -d --force-recreate db backend1 backend2 backend3
+./scripts/smoke-test.sh
+```
+
+```text
+Container guessgame-db-1 Recreated
+Container guessgame-backend1-1 Recreated
+Container guessgame-backend3-1 Recreated
+Container guessgame-backend2-1 Recreated
+PASS partida criada (S0bhcmcr)
+PASS palpite certo retornou Correct
+PASS balanceamento: 3 backends distintos em 9 requisições
+```
+
+### Crash do PostgreSQL fora do Compose
+
+```bash
+cid=$(docker compose ps -q db)
+pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+test "$pid" -gt 1
+docker inspect -f '{{.RestartCount}}' "$cid"
+docker run --rm --network none --pid=host --cap-drop=ALL --cap-add=KILL alpine kill -9 "$pid"
+sleep 5
+docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.Status}}' "$cid"
 docker compose up -d --no-build --wait db
-curl -sS -w '\nHTTP %{http_code}\n' http://localhost:8080/api/health
+curl -sS -o /dev/null -w 'GET /api/health HTTP %{http_code}\n' http://localhost:8080/api/health
 for i in 1 2 3; do
   curl -sS -o /dev/null -w 'POST /api/create HTTP %{http_code}\n' \
     -H 'Content-Type: application/json' -d '{"password":"teste"}' http://localhost:8080/api/create
@@ -140,13 +208,14 @@ docker compose ps
 ```
 
 ```text
+0
+1 0 running
 Container guessgame-db-1 Healthy
-{"status":"ok"}
-HTTP 200
+GET /api/health HTTP 200
 POST /api/create HTTP 500
 POST /api/create HTTP 500
 POST /api/create HTTP 500
-PASS partida criada (JMqBL1yW)
+PASS partida criada (Y0tVdm5I)
 PASS palpite certo retornou Correct
 PASS balanceamento: 3 backends distintos em 9 requisições
 ```
