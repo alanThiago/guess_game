@@ -1,0 +1,88 @@
+# Configuração compartilhada pelas três réplicas da API.
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      VERSION: ${BACKEND_TAG:-1.0.0}
+      SOURCE_URL: ${SOURCE_URL:-https://github.com/alanThiago/guess_game}
+  image: ${BACKEND_IMAGE:-guess-backend}:${BACKEND_TAG:-1.0.0}
+  restart: unless-stopped
+  environment:
+    FLASK_APP: run.py
+    FLASK_DB_TYPE: postgres
+    FLASK_DB_HOST: db
+    FLASK_DB_NAME: ${DB_NAME:-guessgame}
+    FLASK_DB_USER: ${DB_USER:-guess}
+    FLASK_DB_PASSWORD: ${DB_PASSWORD:-guess_secret}
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2).close()"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+    start_period: 10s
+  networks: [web, data]
+
+services:
+  db:
+    image: postgres:${POSTGRES_VERSION:-16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-guessgame}
+      POSTGRES_USER: ${DB_USER:-guess}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-guess_secret}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Usa TCP para aguardar o servidor definitivo após a inicialização do volume.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      retries: 10
+    networks: [data]
+
+  backend1:
+    <<: *backend
+  backend2:
+    <<: *backend
+  backend3:
+    <<: *backend
+
+  # O proxy é o único serviço com porta publicada no host.
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        REACT_APP_BACKEND_URL: /api
+        VERSION: ${FRONTEND_TAG:-1.0.0}
+        SOURCE_URL: ${SOURCE_URL:-https://github.com/alanThiago/guess_game}
+    image: ${FRONTEND_IMAGE:-guess-frontend}:${FRONTEND_TAG:-1.0.0}
+    restart: unless-stopped
+    ports: ["${HTTP_PORT:-8080}:80"]
+    depends_on:
+      backend1:
+        condition: service_healthy
+      backend2:
+        condition: service_healthy
+      backend3:
+        condition: service_healthy
+    healthcheck:
+      # Usa o endereço IPv4 em que o NGINX escuta.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks: [web]
+
+networks:
+  web:
+    driver: bridge
+  data:
+    driver: bridge
+    internal: true
+
+volumes:
+  pgdata:
