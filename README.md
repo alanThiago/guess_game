@@ -26,7 +26,7 @@ host:8080 --> nginx:80
 
 ## Pré-requisitos
 
-Docker Engine e Docker Compose v2 (2.17 ou superior) ou v5, pelo comando `docker compose`. A pilha foi testada com v5.5.1, e a configuração foi validada com v2.29.7. A aplicação roda com Python e Node dentro das imagens. Para executar o smoke test no host, use Bash, curl e Python 3.
+Docker Engine e Docker Compose v2 (2.17 ou superior) ou v5, pelo comando `docker compose`. A subida com volume vazio e o smoke test passaram com v5.5.1 e v2.29.7. A aplicação roda com Python e Node dentro das imagens. Para executar o smoke test no host, use Bash, curl e Python 3.
 
 ## Instalação e uso
 
@@ -54,7 +54,7 @@ Use Ctrl+C para sair dos logs. `docker compose down` preserva o volume do banco.
 - **Mesma origem.** O NGINX serve o React e recebe as chamadas da API na mesma origem, dispensando CORS no navegador. O Create React App embute `REACT_APP_BACKEND_URL=/api` no bundle. A barra final em `proxy_pass http://backend/` remove o prefixo, então `/api/health` chega ao Flask como `/health`. O fallback para `index.html` permite acesso direto às rotas da SPA.
 - **Balanceamento.** Três serviços explícitos compartilham a configuração por âncora YAML. O upstream usa round-robin, `max_fails=3` e `fail_timeout=10s` para detectar falhas, e `proxy_next_upstream` encaminha operações elegíveis a outra réplica em erros de conexão, timeout ou HTTP 502–504. Requisições POST já enviadas ao backend ficam sujeitas às regras de retry do NGINX para métodos não idempotentes. `resolve` consulta o DNS interno do Docker para acompanhar mudanças de IP, e `X-Upstream` mostra os endereços tentados.
 - **Isolamento e dados.** A rede `web` conecta o NGINX aos backends. A rede interna `data` conecta os backends ao PostgreSQL. Só o NGINX publica porta no host. O volume nomeado `pgdata` preserva os dados após a remoção dos containers.
-- **Inicialização e recuperação.** Os serviços usam `restart: unless-stopped` e healthchecks. `depends_on` com `service_healthy` aguarda o banco porque o backend abre a conexão durante a inicialização. Um container apenas `unhealthy` continua rodando. A dependência com `restart: true` propaga `docker compose restart db` aos backends.
+- **Inicialização e recuperação.** Os serviços usam `restart: unless-stopped` e healthchecks. `depends_on` com `service_healthy` aguarda o banco porque o backend abre a conexão durante a inicialização. As demais réplicas aguardam o `backend1` criar a tabela e responder ao healthcheck na primeira subida. Um container apenas `unhealthy` continua rodando. A dependência com `restart: true` propaga `docker compose restart db` aos backends.
 - **Imagens.** O backend usa `python:3.12-slim` e roda como usuário não-root. A imagem do frontend compila o React em `node:18.17.0-alpine` e copia o build para `nginx:1.28-alpine`. As labels OCI de versão recebem a tag pelo argumento `VERSION`.
 - **Servidor Flask.** O projeto mantém `flask run`, um servidor de desenvolvimento, para preservar as dependências fornecidas. Adotar Gunicorn exigiria alterar `requirements.txt`, arquivo protegido pelo enunciado. `STOPSIGNAL SIGINT` permite que o Python encerre rapidamente ao receber o sinal do Docker.
 
