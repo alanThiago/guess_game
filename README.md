@@ -1,153 +1,138 @@
-# Jogo de Adivinhação com Flask
+# Guess Game com Docker Compose
 
-Este é um simples jogo de adivinhação desenvolvido utilizando o framework Flask. O jogador deve adivinhar uma senha criada aleatoriamente, e o sistema fornecerá feedback sobre o número de letras corretas e suas respectivas posições.
+**Acesse [http://localhost:8080](http://localhost:8080).** Para usar outra porta, altere `HTTP_PORT` no [.env](.env) e aplique com `docker compose up -d nginx`.
 
-## Funcionalidades
+Jogo de adivinhação com frontend React, API Flask replicada e PostgreSQL. Um único container NGINX serve a interface e distribui as chamadas da API.
 
-- Criação de um novo jogo com uma senha fornecida pelo usuário.
-- Adivinhe a senha e receba feedback se as letras estão corretas e/ou em posições corretas.
-- As senhas são armazenadas  utilizando base64.
-- As adivinhações incorretas retornam uma mensagem com dicas.
-  
-## Requisitos
+```mermaid
+flowchart LR
+    Browser["Navegador · host:8080"] --> NGINX["NGINX · :80"]
+    NGINX -->|"/"| React["React estático"]
+    NGINX -->|"/api/"| Upstream["Upstream round-robin"]
+    Upstream --> Flask["backend1, backend2, backend3 · :5000"]
+    Flask --> DB["db · PostgreSQL :5432"]
+    DB --> Volume[("pgdata")]
+```
 
-- Python 3.8+ - 3.12
-- Flask
-- Um banco de dados local (ou um mecanismo de armazenamento configurado em `current_app.db`)
-- node 18.17.0
+## Pré-requisitos
 
-## Instalação
+Docker Engine e Docker Compose v2 (2.17 ou superior) ou v5, pelo comando `docker compose`. A pilha foi testada com v5.5.1, e a configuração foi validada com v2.29.7. A aplicação roda com Python e Node dentro das imagens. Para executar o smoke test no host, use Bash, curl e Python 3.
 
-1. Clone o repositório:
+## Instalação e uso
 
-   ```bash
-   git clone https://github.com/fams/guess_game.git
-   cd guess-game
-   ```
+```bash
+git clone https://github.com/alanThiago/guess_game.git
+cd guess_game
+docker compose up -d --build
+docker compose ps
+./scripts/smoke-test.sh
+```
 
-2. Crie um ambiente virtual e ative-o:
+**Maker** cria a partida a partir da palavra secreta e mostra o `game_id`. Em **Breaker**, informe esse ID e tente adivinhar a palavra. O smoke test verifica a interface, os palpites e a distribuição de tráfego. Se mudar a porta para 8081, execute `BASE_URL=http://localhost:8081 ./scripts/smoke-test.sh`.
 
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # Linux/Mac
-   venv\Scripts\activate  # Windows
-   ```
+```bash
+docker compose logs -f nginx backend1
+docker compose down
+```
 
-3. Instale as dependências:
+Use Ctrl+C para sair dos logs. `docker compose down` preserva o volume do banco. **Para apagar todas as partidas**, execute `docker compose down -v`. Esse comando remove o volume `pgdata` do projeto.
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+## Decisões de design
 
-4. Configure o banco de dados com as variáveis de ambiente no arquivo start-backend.sh
-    1. Para sqlite
+- **Mesma origem.** O NGINX serve o React e recebe as chamadas da API na mesma origem, dispensando CORS no navegador. O Create React App embute `REACT_APP_BACKEND_URL=/api` no bundle. A barra final em `proxy_pass http://backend/` remove o prefixo, então `/api/health` chega ao Flask como `/health`. O fallback para `index.html` permite acesso direto às rotas da SPA.
+- **Balanceamento.** Três serviços explícitos compartilham a configuração por âncora YAML. O upstream usa round-robin, `max_fails=3` e `fail_timeout=10s` para detectar falhas, e `proxy_next_upstream` encaminha operações elegíveis a outra réplica em erros de conexão, timeout ou HTTP 502–504. Requisições POST já enviadas ao backend ficam sujeitas às regras de retry do NGINX para métodos não idempotentes. `resolve` consulta o DNS interno do Docker para acompanhar mudanças de IP, e `X-Upstream` mostra os endereços tentados.
+- **Isolamento e dados.** A rede `web` conecta o NGINX aos backends. A rede interna `data` conecta os backends ao PostgreSQL. Só o NGINX publica porta no host. O volume nomeado `pgdata` preserva os dados após a remoção dos containers.
+- **Inicialização e recuperação.** Os serviços usam `restart: unless-stopped` e healthchecks. `depends_on` com `service_healthy` aguarda o banco porque o backend abre a conexão durante a inicialização. Um container apenas `unhealthy` continua rodando. A dependência com `restart: true` propaga `docker compose restart db` aos backends.
+- **Imagens.** O backend usa `python:3.12-slim` e roda como usuário não-root. A imagem do frontend compila o React em `node:18.17.0-alpine` e copia o build para `nginx:1.28-alpine`. As labels OCI de versão recebem a tag pelo argumento `VERSION`.
+- **Servidor Flask.** O projeto mantém `flask run`, um servidor de desenvolvimento, para preservar as dependências fornecidas. Adotar Gunicorn exigiria alterar `requirements.txt`, arquivo protegido pelo enunciado. `STOPSIGNAL SIGINT` permite que o Python encerre rapidamente ao receber o sinal do Docker.
 
-        ```bash
-            export FLASK_APP="run.py"
-            export FLASK_DB_TYPE="sqlite"            # Use SQLITE
-            export FLASK_DB_PATH="caminho/db.sqlite" # caminho do banco
-        ```
+## Atualização de componentes
 
-    2. Para Postgres
+| Variável | Padrão | Finalidade |
+|---|---|---|
+| `COMPOSE_PROJECT_NAME` | `guessgame` | Prefixo dos recursos do projeto |
+| `HTTP_PORT` | `8080` | Porta publicada pelo NGINX |
+| `POSTGRES_VERSION` | `16-alpine` | Tag da imagem do PostgreSQL |
+| `BACKEND_IMAGE` / `BACKEND_TAG` | `guess-backend` / `1.0.0` | Imagem e tag do Flask |
+| `FRONTEND_IMAGE` / `FRONTEND_TAG` | `guess-frontend` / `1.0.0` | Imagem e tag do React com NGINX |
+| `SOURCE_URL` | `https://github.com/alanThiago/guess_game` | Fonte nas labels OCI |
+| `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `guessgame` / `guess` / `guess_secret` | Credenciais de demonstração |
 
-        ```bash
-            export FLASK_APP="run.py"
-            export FLASK_DB_TYPE="postgres"       # Use postgres
-            export FLASK_DB_USER="postgres"       # Usuário do banco
-            export FLASK_DB_NAME="postgres"       # Nome do Banco
-            export FLASK_DB_PASSWORD="secretpass" # Senha do banco
-            export FLASK_DB_HOST="localhost"      # Hostname
-            export FLASK_DB_PORT="5432"           # Porta
-        ```
+### Backend e frontend
 
-    3. Para DynamoDB
+Altere `BACKEND_TAG` no `.env`, por exemplo para `1.0.1`, e execute:
 
-        ```bash
-        export FLASK_APP="run.py"
-        export FLASK_DB_TYPE="dynamodb"       # Use postgres
-        export AWS_DEFAULT_REGION="us-east-1" # AWS region
-        export AWS_ACCESS_KEY_ID="FAKEACCESSKEY123456" 
-        export AWS_SECRET_ACCESS_KEY="FakeSecretAccessKey987654321"
-        export AWS_SESSION_TOKEN="FakeSessionTokenABCDEFGHIJKLMNOPQRSTUVXYZ1234567890"
-        ```
+```bash
+docker compose build backend1
+docker compose up -d backend1 backend2 backend3
+./scripts/smoke-test.sh
+```
 
-5. Execute o backend
+Para uma atualização gradual, execute `docker compose up -d --no-deps --wait backend1`, depois repita para `backend2` e `backend3`, aguardando cada réplica voltar ao balanceamento. As outras réplicas continuam servindo durante a troca. Use versões compatíveis entre si e com o mesmo esquema do banco.
 
-   ```bash
-   ./start-backend.sh &
-   ```
+Para atualizar o frontend, altere `FRONTEND_TAG` e execute `docker compose up -d --build nginx`. O NGINX é único, portanto sua recriação pode causar uma breve interrupção.
 
-6. Cuidado! verifique se o seu linux está lendo o arquivo .sh com fim de linha do windows CRLF. Para verificar utilize o vim -b start-backend.sh
+### PostgreSQL
 
-## Frontend
-No diretorio de frontend
+Para uma atualização **minor** da mesma série, faça backup, altere `POSTGRES_VERSION` e execute `docker compose up -d db`. A série pode reutilizar o volume. Em seguida, use `docker compose restart db` para reabrir as conexões dos backends. No teste com Compose v5.5.1, a recriação direcionada apenas ao banco deixou os backends com as conexões antigas. Veja [os resultados](docs/TESTES.md#recriação-do-banco).
 
-1. Instale o node com o nvm. Se não tiver o nvm instalado, siga o [tutorial](https://github.com/nvm-sh/nvm?tab=readme-ov-file#installing-and-updating)
+Uma atualização **major**, como 16 → 17, exige migração. O exemplo usa dump/restore para um volume novo e preserva o volume antigo. Os comandos usam as credenciais de demonstração. Escolha um nome de projeto ainda sem volume, pare as escritas antes do dump e ajuste os nomes se personalizou o `.env`. [Guia de atualização do PostgreSQL](https://www.postgresql.org/docs/17/upgrading.html).
 
-    ```bash
-    nvm install 18.17.0
-    nvm use 18.17.0
-    # Habilite o yarn
-    corepack enable
-    ```
+```bash
+docker compose stop nginx backend1 backend2 backend3
+(umask 077; docker compose exec -T db pg_dumpall -U guess > guessgame-pg16.sql)
 
-2. Instale as dependências do node com o npm:
+# Inicializa um volume novo com um usuário temporário diferente dos usuários do dump.
+DB_NAME=postgres DB_USER=migration_admin POSTGRES_VERSION=17-alpine \
+  docker compose -p guessgame17 up -d --wait db
+DB_NAME=postgres DB_USER=migration_admin POSTGRES_VERSION=17-alpine \
+  docker compose -p guessgame17 exec -T db \
+  psql -X -v ON_ERROR_STOP=1 -U migration_admin -d postgres < guessgame-pg16.sql
 
-    ```bash
-    npm install
-    ```
+# Usa novamente as credenciais habituais, restauradas pelo dump.
+POSTGRES_VERSION=17-alpine docker compose -p guessgame17 up -d --wait
+./scripts/smoke-test.sh
+```
 
-3. Exporte a url onde está executando o backend e execute o backend.
+Depois de validar, defina `COMPOSE_PROJECT_NAME=guessgame17` e `POSTGRES_VERSION=17-alpine` no `.env` para usar o novo projeto nos próximos comandos. O dump contém credenciais e dados. Se a restauração falhar, mantenha o projeto original como fonte de recuperação.
 
-   ```bash
-    export REACT_APP_BACKEND_URL=http://localhost:5000
-    yarn start
-   ```
+### Registry e rollback
 
-## Como Jogar
+Para usar imagens já publicadas, ajuste `BACKEND_IMAGE` e `FRONTEND_IMAGE` para nomes como `ghcr.io/usuario/guess-backend` e `ghcr.io/usuario/guess-frontend`, e escolha tags existentes. As imagens devem corresponder à configuração deste projeto, incluindo o prefixo `/api` no frontend. Autentique no registry se as imagens forem privadas.
 
-### 1. Criar um novo jogo
+```bash
+docker compose pull
+docker compose up -d
+./scripts/smoke-test.sh
+```
 
-Acesse a url do frontend http://localhost:3000
+Para reverter backend ou frontend, restaure a tag anterior no `.env` e execute `docker compose up -d`. Mantenha a imagem anterior disponível localmente ou no registry. Para voltar de uma versão major do PostgreSQL, use o volume original com sua imagem compatível ou restaure um backup. Trocar apenas a tag do banco após uma migração major não reverte o formato dos dados.
 
-Digite uma frase secreta
+## Resiliência e limitações
 
-Envie
+Os testes cobrem crash de uma réplica, failover com dois backends, persistência após `down` e `up`, troca de IP sem reiniciar o NGINX e recuperação após reinício do banco. Consulte [comandos e saídas em docs/TESTES.md](docs/TESTES.md).
 
-Salve o game-id
+- Um `game_id` inexistente pode retornar HTTP 500 pela maneira como a aplicação trata o resultado vazio da consulta.
+- Cada backend abre uma única conexão na inicialização. Após um crash do PostgreSQL fora do Compose, `/api/health` pode continuar em HTTP 200 enquanto as operações com dados falham. Quando o banco voltar a `healthy`, execute `docker compose restart backend1 backend2 backend3`.
 
+## Estrutura do repositório
 
-### 2. Adivinhar a senha
-
-Acesse a url do frontend http://localhost:3000
-
-Vá para o endponint breaker
-
-entre com o game_id que foi gerado pelo Creator
-
-Tente adivinhar
-
-## Estrutura do Código
-
-### Rotas:
-
-- **`/create`**: Cria um novo jogo. Armazena a senha codificada em base64 e retorna um `game_id`.
-- **`/guess/<game_id>`**: Permite ao usuário adivinhar a senha. Compara a adivinhação com a senha armazenada e retorna o resultado.
-
-### Classes Importantes:
-
-- **`Guess`**: Classe responsável por gerenciar a lógica de comparação entre a senha e a tentativa do jogador.
-- **`WrongAttempt`**: Exceção personalizada que é levantada quando a tentativa está incorreta.
-
-
-
-## Melhorias Futuras
-
-- Implementar autenticação de usuário para salvar e carregar jogos.
-- Adicionar limite de tentativas.
-- Melhorar a interface de feedback para as tentativas de adivinhação.
-
-## Licença
-
-Este projeto está licenciado sob a [MIT License](LICENSE).
-
+| Caminho | Descrição |
+|---|---|
+| `README.md` | Arquitetura e guia de operação |
+| `docs/APP.md` | README original da aplicação |
+| `docs/TESTES.md` | Evidências dos testes de resiliência |
+| `docker-compose.yml` | Serviços, redes, volume e healthchecks |
+| `.env` | Versões, porta e credenciais de demonstração |
+| `.dockerignore` | Exclusões do contexto de build |
+| `Dockerfile` | Imagem do backend Flask |
+| `frontend/Dockerfile` | Build React e imagem final do NGINX |
+| `nginx/default.conf` | Proxy, balanceamento e roteamento da SPA |
+| `scripts/smoke-test.sh` | Teste fim a fim e verificação do balanceamento |
+| `run.py` | Ponto de entrada do Flask |
+| `guess/` | Rotas e regras do jogo |
+| `repository/` | Implementações de persistência |
+| `requirements*.txt` | Dependências Python da aplicação |
+| `frontend/src/` e `frontend/public/` | Fontes e arquivos públicos do React |
+| `frontend/package.json` e `frontend/package-lock.json` | Dependências e scripts do frontend |
+| `tests/` e `frontend/cypress/` | Testes originais da aplicação |
