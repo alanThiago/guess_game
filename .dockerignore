@@ -1,0 +1,18 @@
+# Metadados, ambientes locais e cache do Python
+.git
+.idea
+.venv
+venv
+**/__pycache__
+**/*.pyc
+
+# Dados locais, testes e documentação
+db/
+**/*.sqlite3
+tests
+**/*.md
+
+# Dependências, build e testes locais do frontend
+frontend/node_modules
+frontend/build
+frontend/cypress
