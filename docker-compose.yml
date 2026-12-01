@@ -15,7 +15,7 @@ x-backend: &backend
     FLASK_DB_NAME: ${DB_NAME:-guessgame}
     FLASK_DB_USER: ${DB_USER:-guess}
     FLASK_DB_PASSWORD: ${DB_PASSWORD:-guess_secret}
-  depends_on:
+  depends_on: &backend-dependencies
     db:
       condition: service_healthy
       restart: true
@@ -48,8 +48,14 @@ services:
     <<: *backend
   backend2:
     <<: *backend
+    # A primeira réplica termina de criar a tabela antes das demais.
+    depends_on: &replica-dependencies
+      <<: *backend-dependencies
+      backend1:
+        condition: service_healthy
   backend3:
     <<: *backend
+    depends_on: *replica-dependencies
 
   # O proxy é o único serviço com porta publicada no host.
   nginx:
