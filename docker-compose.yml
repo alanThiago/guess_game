@@ -18,6 +18,7 @@ x-backend: &backend
   depends_on:
     db:
       condition: service_healthy
+      restart: true
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2).close()"]
     interval: 10s
