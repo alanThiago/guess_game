@@ -4,14 +4,24 @@
 
 Jogo de adivinhação com frontend React, API Flask replicada e PostgreSQL. Um único container NGINX serve a interface e distribui as chamadas da API.
 
-```mermaid
-flowchart LR
-    Browser["Navegador · host:8080"] --> NGINX["NGINX · :80"]
-    NGINX -->|"/"| React["React estático"]
-    NGINX -->|"/api/"| Upstream["Upstream round-robin"]
-    Upstream --> Flask["backend1, backend2, backend3 · :5000"]
-    Flask --> DB["db · PostgreSQL :5432"]
-    DB --> Volume[("pgdata")]
+```text
+Navegador
+    |
+    v
+host:8080 --> nginx:80
+                |
+                +-- /      --> React (arquivos estaticos)
+                |
+                +-- /api/  --> upstream (round-robin)
+                                     |
+                                     v
+                      backend1:5000 / backend2:5000 / backend3:5000
+                                     |
+                                     v
+                              db:5432 (PostgreSQL)
+                                     |
+                                     v
+                                volume pgdata
 ```
 
 ## Pré-requisitos
@@ -19,6 +29,8 @@ flowchart LR
 Docker Engine e Docker Compose v2 (2.17 ou superior) ou v5, pelo comando `docker compose`. A pilha foi testada com v5.5.1, e a configuração foi validada com v2.29.7. A aplicação roda com Python e Node dentro das imagens. Para executar o smoke test no host, use Bash, curl e Python 3.
 
 ## Instalação e uso
+
+O repositório já inclui um `.env` de demonstração. Se precisar recriá-lo, use `cp .env.example .env`.
 
 ```bash
 git clone https://github.com/alanThiago/guess_game.git
@@ -124,6 +136,7 @@ Os testes cobrem crash de uma réplica, failover com dois backends, persistênci
 | `docs/TESTES.md` | Evidências dos testes de resiliência |
 | `docker-compose.yml` | Serviços, redes, volume e healthchecks |
 | `.env` | Versões, porta e credenciais de demonstração |
+| `.env.example` | Modelo para recriar o `.env` |
 | `.dockerignore` | Exclusões do contexto de build |
 | `Dockerfile` | Imagem do backend Flask |
 | `frontend/Dockerfile` | Build React e imagem final do NGINX |
