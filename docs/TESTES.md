@@ -57,20 +57,48 @@ Como observação, `docker compose exec -T backend2 sh -c 'kill -INT 1'` também
 
 ## B. Failover
 
+Na versão anterior, `POST /api/create` retornou HTTP 502 logo após a parada de uma réplica. O NGINX podia manter o IP antigo por até 10 segundos (`resolver valid=10s`). Por padrão, o NGINX não tenta outra réplica para um POST que já foi encaminhado. Como as rotas do jogo usam POST, a configuração passou a incluir `non_idempotent` e `proxy_next_upstream_tries 3`. Se a primeira réplica gravar uma partida e cair antes de responder, o retry pode deixar uma partida órfã.
+
 ```bash
+post_batch() {
+  for i in $(seq 1 30); do
+    curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8080/api/create \
+      -H 'Content-Type: application/json' -d '{"password":"x"}'
+  done | sort | uniq -c
+}
+
+docker compose up -d --build nginx
+docker compose exec -T nginx nginx -t
 docker compose stop backend3
+post_batch
 EXPECTED_BACKENDS=2 ./scripts/smoke-test.sh
-docker compose start backend3
+docker compose start backend3 && sleep 15 && ./scripts/smoke-test.sh
+
+cid=$(docker compose ps -q backend2)
+pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+test "$pid" -gt 1
+docker run --rm --network none --pid=host --cap-drop=ALL --cap-add=KILL alpine kill -9 "$pid"
+post_batch
+docker compose up -d --no-build --wait backend2
+docker inspect -f '{{.RestartCount}}' "$cid"
+./scripts/smoke-test.sh
 ```
 
 ```text
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
 Container guessgame-backend3-1 Stopped
+Após stop: 30 200
 PASS palpite certo retornou Correct
 PASS balanceamento: 2 backends distintos em 9 requisições
 Container guessgame-backend3-1 Started
+PASS balanceamento: 3 backends distintos em 9 requisições
+Após crash: 30 200
+RestartCount do backend2: 0 -> 1
+PASS balanceamento: 3 backends distintos em 9 requisições
 ```
 
-O smoke test saiu com código 0 enquanto a terceira réplica estava parada.
+Os dois lotes começaram imediatamente após a falha, sem espera pela atualização do DNS. O smoke test saiu com código 0 com duas réplicas após a parada e com três réplicas após cada recuperação.
 
 ## C. Persistência do jogo
 
