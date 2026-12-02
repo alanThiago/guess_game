@@ -57,7 +57,17 @@ Como observação, `docker compose exec -T backend2 sh -c 'kill -INT 1'` também
 
 ## B. Failover
 
-Na versão anterior, `POST /api/create` retornou HTTP 502 logo após a parada de uma réplica. O NGINX podia manter o IP antigo por até 10 segundos (`resolver valid=10s`). Por padrão, o NGINX não tenta outra réplica para um POST que já foi encaminhado. Como as rotas do jogo usam POST, a configuração passou a incluir `non_idempotent` e `proxy_next_upstream_tries 3`. Se a primeira réplica gravar uma partida e cair antes de responder, o retry pode deixar uma partida órfã.
+Na reprodução anterior à correção, após o crash de `backend2` e a parada de `backend3`, 1 de 15 POSTs retornou HTTP 502 com `X-Upstream: 172.19.0.3:5000, backend`. O log fornecido na reprodução registrou:
+
+```text
+[error] backend3 could not be resolved (3: Host not found)
+[error] *37 upstream timed out (110) while connecting ... 172.19.0.3:5000
+[error] *37 no live upstreams while connecting to upstream
+```
+
+A re-resolução removeu `backend3` durante o timeout de conexão. A configuração atual mantém os três endereços do upstream fixos, limita a conexão a 1 segundo e permite até três tentativas. Falhas de conexão anteriores ao envio do POST continuam elegíveis para retry.
+
+Execute em ambiente descartável. O `down -v` apaga o volume de partidas.
 
 ```bash
 post_batch() {
@@ -67,38 +77,56 @@ post_batch() {
   done | sort | uniq -c
 }
 
-docker compose up -d --build nginx
-docker compose exec -T nginx nginx -t
-docker compose stop backend3
-post_batch
-EXPECTED_BACKENDS=2 ./scripts/smoke-test.sh
-docker compose start backend3 && sleep 15 && ./scripts/smoke-test.sh
-
-cid=$(docker compose ps -q backend2)
-pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
-test "$pid" -gt 1
-docker run --rm --network none --pid=host --cap-drop=ALL --cap-add=KILL alpine kill -9 "$pid"
-post_batch
-docker compose up -d --no-build --wait backend2
-docker inspect -f '{{.RestartCount}}' "$cid"
+docker compose down -v
+docker compose up -d --build --wait
 ./scripts/smoke-test.sh
+
+for mode in crash-stop stop; do
+  for round in $(seq 1 10); do
+    if [ "$mode" = crash-stop ]; then
+      cid=$(docker compose ps -q backend2)
+      pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+      test "$pid" -gt 1 || exit 1
+      docker run --rm --network none --pid=host --cap-drop=ALL --cap-add=KILL alpine kill -9 "$pid"
+      sleep 20
+    fi
+    docker compose stop backend3
+    printf '%s %s\n' "$mode" "$round"
+    post_batch
+    docker compose start backend3
+    sleep 15
+  done
+done
 ```
 
 ```text
-nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
-nginx: configuration file /etc/nginx/nginx.conf test is successful
-Container guessgame-backend3-1 Stopped
-Após stop: 30 200
-PASS palpite certo retornou Correct
-PASS balanceamento: 2 backends distintos em 9 requisições
-Container guessgame-backend3-1 Started
-PASS balanceamento: 3 backends distintos em 9 requisições
-Após crash: 30 200
-RestartCount do backend2: 0 -> 1
-PASS balanceamento: 3 backends distintos em 9 requisições
+crash-stop 01: 30 200
+crash-stop 02: 30 200
+crash-stop 03: 30 200
+crash-stop 04: 30 200
+crash-stop 05: 30 200
+crash-stop 06: 30 200
+crash-stop 07: 30 200
+crash-stop 08: 30 200
+crash-stop 09: 30 200
+crash-stop 10: 30 200
+crash-stop total: 300/300 HTTP 200
+stop 01: 30 200
+stop 02: 30 200
+stop 03: 30 200
+stop 04: 30 200
+stop 05: 30 200
+stop 06: 30 200
+stop 07: 30 200
+stop 08: 30 200
+stop 09: 30 200
+stop 10: 30 200
+stop total: 300/300 HTTP 200
 ```
 
-Os dois lotes começaram imediatamente após a falha, sem espera pela atualização do DNS. O smoke test saiu com código 0 com duas réplicas após a parada e com três réplicas após cada recuperação.
+Cada lote começou logo após a parada de `backend3`. Nas rodadas com crash, o contador de reinícios de `backend2` aumentou em um e o container voltou a `healthy` antes da parada de `backend3`.
+
+A subida limpa com `up -d --build --wait` também foi repetida com o binário standalone do Compose v2.29.7. Os cinco serviços ficaram `healthy` e o smoke test reportou `PASS balanceamento: 3 backends distintos em 9 requisições`.
 
 ## C. Persistência do jogo
 
@@ -123,41 +151,26 @@ Container guessgame-nginx-1 Started
 
 O `down` preservou o volume nomeado e o jogo foi recuperado pelo mesmo ID.
 
-## D. Recriação do backend com IP novo
-
-A primeira recriação reaproveitou o IP `172.19.0.2`. Para testar a resolução dinâmica, parei o backend e deixei um container temporário ocupar o endereço liberado antes de recriá-lo.
+## D. Recriação do backend com IP fixo
 
 ```bash
 web_ip() { docker inspect -f '{{(index .NetworkSettings.Networks "guessgame_web").IPAddress}}' "$1"; }
 nginx_state() { docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q nginx)"; }
 web_ip "$(docker compose ps -q backend1)"
 nginx_state
-docker compose stop backend1
-reserve=$(docker run --rm -d --network guessgame_web --entrypoint sleep guess-frontend:1.0.0 120)
-web_ip "$reserve"
 docker compose up -d --force-recreate --no-deps backend1
 web_ip "$(docker compose ps -q backend1)"
 nginx_state
-sleep 12
+# Aguarde até o healthcheck do backend1 voltar a healthy.
 ./scripts/smoke-test.sh
-for i in 1 2 3; do
-  curl -fsS -D - -o /dev/null http://localhost:8080/api/health | grep -i '^x-upstream:'
-done
-docker stop "$reserve"
 ```
 
 ```text
-antes: 172.19.0.4
-reserva: 172.19.0.4
-depois: 172.19.0.6
-NGINX antes e depois: 6795c24b990f… 2026-12-01T23:34:40.390557548Z
+backend1 IP: 10.250.10.11 -> 10.250.10.11
+NGINX antes: 3ee5936148a2… 2026-12-02T00:16:29.874070251Z
+NGINX depois: 3ee5936148a2… 2026-12-02T00:16:29.874070251Z
 PASS balanceamento: 3 backends distintos em 9 requisições
-X-Upstream: 172.19.0.6:5000
-X-Upstream: 172.19.0.3:5000
-X-Upstream: 172.19.0.2:5000
 ```
-
-O ID e o horário de início do NGINX permaneceram iguais.
 
 ## E. Reinício do PostgreSQL
 
@@ -249,3 +262,28 @@ PASS balanceamento: 3 backends distintos em 9 requisições
 ```
 
 Cada backend mantém uma conexão com o banco aberta desde a inicialização. O reinício do PostgreSQL invalida essa conexão, e `/api/health` consulta apenas o Flask. A recuperação operacional é executar `docker compose restart backend1 backend2 backend3` depois de o banco voltar a `healthy`. Após o procedimento, os cinco serviços estavam saudáveis e o smoke test saiu com código 0.
+
+## F. Reinício do NGINX com uma réplica parada
+
+```bash
+docker compose stop backend3
+docker compose restart nginx
+# Aguarde o healthcheck do NGINX.
+docker compose ps nginx backend3
+EXPECTED_BACKENDS=2 ./scripts/smoke-test.sh
+docker compose start backend3
+# Aguarde o healthcheck e a janela de fail_timeout de 10s.
+./scripts/smoke-test.sh
+```
+
+```text
+Container guessgame-backend3-1 Stopped
+Container guessgame-nginx-1 Started
+guessgame-nginx-1   ...   Up 10 seconds (healthy)
+PASS balanceamento: 2 backends distintos em 9 requisições
+Container guessgame-backend3-1 Started
+FAIL balanceamento: 2 backends distintos, esperados 3
+PASS balanceamento: 3 backends distintos em 9 requisições
+```
+
+O primeiro teste após religar `backend3` foi feito assim que o healthcheck passou e ainda observou duas réplicas. Na repetição, com `backend3` no ar havia 20 segundos, o NGINX já voltara a enviar tráfego às três.

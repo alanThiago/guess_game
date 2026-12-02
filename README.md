@@ -52,7 +52,8 @@ Use Ctrl+C para sair dos logs. `docker compose down` preserva o volume do banco.
 ## Decisões de design
 
 - **Mesma origem.** O NGINX serve o React e recebe as chamadas da API na mesma origem, dispensando CORS no navegador. O Create React App embute `REACT_APP_BACKEND_URL=/api` no bundle. A barra final em `proxy_pass http://backend/` remove o prefixo, então `/api/health` chega ao Flask como `/health`. O fallback para `index.html` permite acesso direto às rotas da SPA.
-- **Balanceamento.** Três serviços explícitos compartilham a configuração por âncora YAML. O upstream usa round-robin, `max_fails=3` e `fail_timeout=10s` para detectar falhas, e `proxy_next_upstream` encaminha operações elegíveis a outra réplica em erros de conexão, timeout ou HTTP 502–504. Com `non_idempotent`, o NGINX pode repetir também os POSTs, com até três tentativas no total. Se uma réplica processar `/create` e cair antes de responder, uma nova tentativa pode deixar uma partida órfã. `resolve` consulta o DNS interno do Docker para acompanhar mudanças de IP, e `X-Upstream` mostra os endereços tentados.
+- **Balanceamento.** Três serviços explícitos compartilham a configuração por âncora YAML. O upstream estático usa round-robin entre `10.250.10.11–13:5000`, com `max_fails=3`, `fail_timeout=10s` e estado de falhas compartilhado entre workers. Os IPs fixos são preservados quando os containers são recriados. Isso evita a corrida do `resolve`, em que uma atualização do DNS durante uma tentativa de conexão podia resultar em `no live upstreams`. O proxy tem até três tentativas e timeout de conexão de 1 segundo. Pode repetir um POST quando a conexão falha antes do envio. `X-Upstream` mostra os endereços tentados.
+- **Sub-rede do proxy.** A rede `web` usa `10.250.10.0/24`, fora dos pools automáticos usuais do Docker. Se houver sobreposição com a rede local, altere a sub-rede e os três `ipv4_address` em `docker-compose.yml`, e ajuste os três endereços em `nginx/default.conf`. Execute `docker compose down` e `docker compose up -d --build` para aplicar a nova rede e o novo upstream.
 - **Isolamento e dados.** A rede `web` conecta o NGINX aos backends. A rede interna `data` conecta os backends ao PostgreSQL. Só o NGINX publica porta no host. O volume nomeado `pgdata` preserva os dados após a remoção dos containers.
 - **Inicialização e recuperação.** Os serviços usam `restart: unless-stopped` e healthchecks. `depends_on` com `service_healthy` aguarda o banco porque o backend abre a conexão durante a inicialização. As demais réplicas aguardam o `backend1` criar a tabela e responder ao healthcheck na primeira subida. Um container apenas `unhealthy` continua rodando. A dependência com `restart: true` propaga `docker compose restart db` aos backends.
 - **Imagens.** O backend usa `python:3.12-slim` e roda como usuário não-root. A imagem do frontend compila o React em `node:18.17.0-alpine` e copia o build para `nginx:1.28-alpine`. As labels OCI de versão recebem a tag pelo argumento `VERSION`.
@@ -101,6 +102,9 @@ DB_NAME=postgres DB_USER=migration_admin POSTGRES_VERSION=17-alpine \
   docker compose -p guessgame17 exec -T db \
   psql -X -v ON_ERROR_STOP=1 -U migration_admin -d postgres < guessgame-pg16.sql
 
+# Libera a sub-rede web do projeto antigo e preserva o volume de origem.
+docker compose down
+
 # Usa novamente as credenciais habituais, restauradas pelo dump.
 POSTGRES_VERSION=17-alpine docker compose -p guessgame17 up -d --wait
 ./scripts/smoke-test.sh
@@ -122,7 +126,7 @@ Para reverter backend ou frontend, restaure a tag anterior no `.env` e execute `
 
 ## Resiliência e limitações
 
-Os testes cobrem crash de uma réplica, failover com dois backends, persistência após `down` e `up`, troca de IP sem reiniciar o NGINX e recuperação após reinício do banco. Consulte [comandos e saídas em docs/TESTES.md](docs/TESTES.md).
+Os testes cobrem crash de uma réplica, failover com dois backends, persistência após `down` e `up`, recriação com IP fixo sem reiniciar o NGINX e recuperação após reinício do banco. Consulte [comandos e saídas em docs/TESTES.md](docs/TESTES.md).
 
 - Um `game_id` inexistente pode retornar HTTP 500 pela maneira como a aplicação trata o resultado vazio da consulta.
 - Cada backend abre uma única conexão na inicialização. Após um crash do PostgreSQL fora do Compose, `/api/health` pode continuar em HTTP 200 enquanto as operações com dados falham. Quando o banco voltar a `healthy`, execute `docker compose restart backend1 backend2 backend3`.
