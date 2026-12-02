@@ -17,7 +17,7 @@ post() {
 }
 
 json_field() {
-    python3 -c 'import json, sys; value = json.load(sys.stdin)[sys.argv[1]]; assert isinstance(value, str) and value; print(value)' "$1"
+    python3 -c 'import json, sys; value = json.load(sys.stdin)[sys.argv[1]]; assert isinstance(value, str) and value; print(value)' "$1" 2>/dev/null
 }
 
 command -v python3 >/dev/null || fail 'python3 é necessário'
