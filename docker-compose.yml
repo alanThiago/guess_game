@@ -25,7 +25,6 @@ x-backend: &backend
     timeout: 3s
     retries: 3
     start_period: 10s
-  networks: [web, data]
 
 services:
   db:
@@ -46,6 +45,9 @@ services:
 
   backend1:
     <<: *backend
+    networks:
+      web: { ipv4_address: 10.250.10.11 }
+      data: {}
   backend2:
     <<: *backend
     # A primeira réplica termina de criar a tabela antes das demais.
@@ -53,9 +55,15 @@ services:
       <<: *backend-dependencies
       backend1:
         condition: service_healthy
+    networks:
+      web: { ipv4_address: 10.250.10.12 }
+      data: {}
   backend3:
     <<: *backend
     depends_on: *replica-dependencies
+    networks:
+      web: { ipv4_address: 10.250.10.13 }
+      data: {}
 
   # O proxy é o único serviço com porta publicada no host.
   nginx:
@@ -87,6 +95,9 @@ services:
 networks:
   web:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 10.250.10.0/24
   data:
     driver: bridge
     internal: true
